@@ -333,6 +333,10 @@ int qca_init(struct lm_spi_device *spi_iface,
 	m.spi = spi_iface;
 	m.rxq = ringbuf_create(QCA_RXQ_MAXSIZE);
 
+	if (!m.rxq) {
+		return -ENOMEM;
+	}
+
 	pthread_mutex_init(&m.transaction_lock, NULL);
 
 	int err = 0;
@@ -344,7 +348,8 @@ int qca_init(struct lm_spi_device *spi_iface,
 		err |= qca_read_reg(QCA_REG_SIGNATURE, &signature);
 		if (signature != QCA_SIGNATURE || err) {
 			QCA_ERROR("QCA700x not found(%d): %x", err, signature);
-			return -ENODEV;
+			err = -ENODEV;
+			goto out;
 		}
 	}
 
@@ -357,9 +362,11 @@ int qca_init(struct lm_spi_device *spi_iface,
 	uint16_t intsrc;
 	err |= qca_read_reg(QCA_REG_INT_SRC, &intsrc);
 	err |= qca_write_reg(QCA_REG_INT_SRC, intsrc);
+out:
 #endif
-
 	if (err) {
+		pthread_mutex_destroy(&m.transaction_lock);
+		ringbuf_destroy(m.rxq);
 		QCA_ERROR("QCA700x init failed(%d)", err);
 	}
 
