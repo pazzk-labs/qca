@@ -304,6 +304,7 @@ int qca_input(const void *instream, size_t instream_len)
 		const size_t packet_len = ((size_t)p[9] << 8) | p[8];
 		const size_t received_len = ringbuf_length(m.rxq);
 		if (packet_len > received_len - PREFIX_LEN - POSTFIX_LEN) {
+			free(buf);
 			return -EAGAIN;
 		}
 
