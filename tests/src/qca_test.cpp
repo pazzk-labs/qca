@@ -26,6 +26,9 @@ static struct {
 	uint16_t available;
 	size_t requested; /* length written to BUFSIZE register */
 	size_t data_len; /* length read from the buffer */
+	uint16_t space; /* WRBUF_AVAILABLE */
+	uint8_t written[1600]; /* written to the buffer including command */
+	size_t written_len;
 } spi;
 
 static void reset_spi(void) {
@@ -48,7 +51,8 @@ int lm_spi_writeread(struct lm_spi_device *dev,
 
 	if (is_register && rx) {
 		const uint16_t value = reg == QCA_REG_SIGNATURE ? spi.signature :
-			reg == QCA_REG_RDBUF_AVAILABLE ? spi.available : 0;
+			reg == QCA_REG_RDBUF_AVAILABLE ? spi.available :
+			reg == QCA_REG_WRBUF_AVAILABLE ? spi.space : 0;
 		LONGS_EQUAL(2, rx_len);
 		rx[0] = (uint8_t)(value >> 8);
 		rx[1] = (uint8_t)value;
@@ -58,6 +62,10 @@ int lm_spi_writeread(struct lm_spi_device *dev,
 	} else if (rx) {
 		spi.data_len = rx_len;
 		memset(rx, 0x5a, rx_len);
+	} else if (!is_register) {
+		CHECK(txdata_len <= sizeof(spi.written));
+		memcpy(spi.written, tx, txdata_len);
+		spi.written_len = txdata_len;
 	}
 	return 0;
 }
@@ -428,4 +436,83 @@ TEST(QCA_INIT, ShouldSucceed_WhenCalledAgainAfterFailure) {
 	LONGS_EQUAL(-ENODEV, qca_init(NULL, NULL, NULL));
 	reset_spi();
 	LONGS_EQUAL(0, qca_init(NULL, NULL, NULL));
+}
+
+TEST_GROUP(QCA_WRITE) {
+	uint8_t data[1600];
+
+	void setup(void) {
+		reset_spi();
+		LONGS_EQUAL(0, qca_init(NULL, NULL, NULL));
+		reset_spi();
+		spi.space = 3000;
+		for (size_t i = 0; i < sizeof(data); i++) {
+			data[i] = pattern(i, 1);
+		}
+	}
+	void teardown(void) {
+		qca_deinit();
+	}
+};
+
+TEST(QCA_WRITE, ShouldWriteFrame_WhenLengthIsOnBoundary) {
+	const size_t len[] = { 60, 1500, 1501, 1514, 1518 };
+
+	for (size_t i = 0; i < ARRAY_LEN(len); i++) {
+		const uint8_t header[] = { 0, 0, 0xaa, 0xaa, 0xaa, 0xaa,
+			(uint8_t)len[i], (uint8_t)(len[i] >> 8), 0, 0 };
+		const uint8_t footer[] = { 0x55, 0x55 };
+
+		LONGS_EQUAL(0, qca_write_encoding(data, len[i]));
+		LONGS_EQUAL(len[i] + 10, spi.requested);
+		LONGS_EQUAL(len[i] + 12, spi.written_len);
+		MEMCMP_EQUAL(header, spi.written, sizeof(header));
+		MEMCMP_EQUAL(data, &spi.written[10], len[i]);
+		MEMCMP_EQUAL(footer, &spi.written[10 + len[i]], sizeof(footer));
+	}
+}
+
+TEST(QCA_WRITE, ShouldReturnInval_WhenFrameIsTooLongOrNull) {
+	LONGS_EQUAL(-EINVAL, qca_write_encoding(data, 1519));
+	LONGS_EQUAL(-EINVAL, qca_write_encoding(NULL, 60));
+	LONGS_EQUAL(0, spi.count);
+}
+
+TEST(QCA_WRITE, ShouldReturnError_WhenSpaceIsNotEnough) {
+	const size_t len[] = { 60, 1518 };
+
+	for (size_t i = 0; i < ARRAY_LEN(len); i++) {
+		/* 10 for the SPI frame and 4 for what hardware adds */
+		spi.written_len = 0;
+		spi.space = (uint16_t)(len[i] + 13);
+		LONGS_EQUAL(-EIO, qca_write_encoding(data, len[i]));
+		LONGS_EQUAL(0, spi.written_len);
+
+		spi.space = (uint16_t)(len[i] + 14);
+		LONGS_EQUAL(0, qca_write_encoding(data, len[i]));
+		LONGS_EQUAL(len[i] + 12, spi.written_len);
+	}
+}
+
+TEST(QCA_WRITE, ShouldPadWithZeros_WhenFrameIsShorterThanMinimum) {
+	const size_t len[] = { 14, 42, 54, 59 };
+	const uint8_t zeros[60] = { 0, };
+
+	for (size_t i = 0; i < ARRAY_LEN(len); i++) {
+		LONGS_EQUAL(0, qca_write_encoding(data, len[i]));
+		LONGS_EQUAL(70, spi.requested);
+		LONGS_EQUAL(72, spi.written_len);
+		BYTES_EQUAL(60, spi.written[6]);
+		BYTES_EQUAL(0, spi.written[7]);
+		MEMCMP_EQUAL(data, &spi.written[10], len[i]);
+		MEMCMP_EQUAL(zeros, &spi.written[10 + len[i]], 60 - len[i]);
+		BYTES_EQUAL(0x55, spi.written[70]);
+		BYTES_EQUAL(0x55, spi.written[71]);
+	}
+}
+
+TEST(QCA_WRITE, ShouldReturnInval_WhenShorterThanEthernetHeader) {
+	LONGS_EQUAL(-EINVAL, qca_write_encoding(data, 0));
+	LONGS_EQUAL(-EINVAL, qca_write_encoding(data, 13));
+	LONGS_EQUAL(0, spi.count);
 }

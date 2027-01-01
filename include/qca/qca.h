@@ -176,8 +176,9 @@ void qca_get_rx_stats(struct qca_rx_stats *stats);
  * This function encodes the given data and writes it to the QCA device over the
  * SPI interface.
  *
- * @param[in] data Pointer to the data to be encoded and written.
- * @param[in] datasize Size of the data to be encoded and written, in bytes.
+ * @param[in] data Pointer to the Ethernet frame to be encoded and written.
+ * @param[in] datasize Size of the frame in bytes including the Ethernet header,
+ *            from 14 to 1518. A frame shorter than 60 is padded with zeros.
  *
  * @return 0 on success, or a negative error code on failure.
  */

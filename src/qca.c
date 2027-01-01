@@ -18,7 +18,8 @@
 #define QCA_SPI_WRAPPER_LEN	10
 #define QCA_HW_BUFSIZE		3163 /* 0xC5B, the buffer in the device */
 #define QCA_HW_PKT_LEN		4 /* added by hardware to each frame it holds */
-#define QCA_ETH_MAXLEN		1500
+#define QCA_ETH_HEADER_LEN	14
+#define QCA_PACKET_MAXLEN	1518 /* 1500 payload + 14 header + 4 VLAN tag */
 
 #define RX_PREFIX_LEN		12 /* hw-generated frame length + SOF + PL + Ver */
 #define RX_POSTFIX_LEN		2 /* 0x5555 */
@@ -30,6 +31,10 @@
 
 #if !defined(MIN)
 #define MIN(a, b)		(((a) > (b))? (b) : (a))
+#endif
+
+#if !defined(MAX)
+#define MAX(a, b)		(((a) > (b))? (a) : (b))
 #endif
 
 #if !defined(QCA_ERROR)
@@ -75,7 +80,7 @@ static bool validate_frame(const void *frame, size_t frame_size)
 
 	uint16_t len = get_spi_frame_len(frame, frame_size);
 
-	if (len > QCA_ETH_MAXLEN ||
+	if (len > QCA_PACKET_MAXLEN ||
 			frame_size < (size_t)(len + QCA_SPI_WRAPPER_LEN)) {
 		return false;
 	}
@@ -101,7 +106,7 @@ static size_t get_frame_size(const void *frame)
 
 static uint8_t *encode_spi_frame(uint8_t *buf, size_t bufsize, size_t datasize)
 {
-	if (datasize > QCA_ETH_MAXLEN ||
+	if (datasize > QCA_PACKET_MAXLEN ||
 			bufsize < datasize + QCA_SPI_WRAPPER_LEN + 2) {
 		QCA_ERROR("invalid parameters %u %u", datasize, bufsize);
 		return NULL;
@@ -195,7 +200,7 @@ static int write_to_qca(void *data, size_t datasize)
 	uint16_t wrbuf = 0;
 
 	if ((err = read_register(m.spi, QCA_REG_WRBUF_AVAILABLE, &wrbuf)) ||
-			wrbuf < datasize) {
+			wrbuf < datasize + QCA_HW_PKT_LEN) {
 		QCA_ERROR("failed to write %u bytes: %d, %u",
 				datasize, err, wrbuf);
 		return -EIO;
@@ -277,13 +282,22 @@ out:
 int qca_write_encoding(const void *data, size_t datasize)
 {
 	uint8_t buf[QCA_MAX_BUFSIZE];
-	uint8_t *p = encode_spi_frame(buf, sizeof(buf), datasize);
+
+	if (!data || datasize < QCA_ETH_HEADER_LEN) {
+		return -EINVAL;
+	}
+
+	/* Short frames are to be padded by the host, as the receiver, Linux for
+	 * one, drops what is below the minimum length of ethernet. */
+	const size_t packet_len = MAX(datasize, QCA_MIN_PACKET_LEN);
+	uint8_t *p = encode_spi_frame(buf, sizeof(buf), packet_len);
 
 	if (!p) {
 		return -EINVAL;
 	}
 
 	memcpy(p, data, datasize);
+	memset(&p[datasize], 0, packet_len - datasize);
 
 	pthread_mutex_lock(&m.transaction_lock);
 	int err = write_to_qca(buf, get_frame_size(&buf[2]/*preserved cmd*/));
