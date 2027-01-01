@@ -16,6 +16,8 @@
 
 #define QCA_RXQ_MAXSIZE		2048
 #define QCA_SPI_WRAPPER_LEN	10
+#define QCA_HW_BUFSIZE		3163 /* 0xC5B, the buffer in the device */
+#define QCA_HW_PKT_LEN		4 /* added by hardware to each frame it holds */
 #define QCA_ETH_MAXLEN		1500
 
 #define RX_PREFIX_LEN		12 /* hw-generated frame length + SOF + PL + Ver */
@@ -142,7 +144,9 @@ static int read_register(struct lm_spi_device *iface,
 	uint8_t cmd[2];
 	encode_spi_request(cmd, reg, true, true);
 	int err = writeread(iface, cmd, sizeof(cmd), result, sizeof(result));
-	*value = (uint16_t)(((uint16_t)result[0] << 8) | result[1]);
+	if (err == 0) {
+		*value = (uint16_t)(((uint16_t)result[0] << 8) | result[1]);
+	}
 	return err;
 }
 
@@ -154,15 +158,6 @@ static int write_register(struct lm_spi_device *iface,
 	cmd[3] = (uint8_t)(value & 0xff);
 	cmd[2] = (uint8_t)(value >> 8);
 	return writeread(iface, cmd, sizeof(cmd), 0, 0);
-}
-
-static int read_buffer_len(struct lm_spi_device *iface)
-{
-	uint16_t len = 0;
-	if (read_register(iface, QCA_REG_RDBUF_AVAILABLE, &len) == 0) {
-		return len;
-	}
-	return 0;
 }
 
 static int fetch_buffer(struct lm_spi_device *iface, uint16_t nr_to_write)
@@ -242,17 +237,31 @@ int qca_clear_interrupt(void)
 
 int qca_read(void *buf, size_t bufsize)
 {
+	if (buf == NULL || bufsize == 0) {
+		return -EINVAL;
+	}
+
 	pthread_mutex_lock(&m.transaction_lock);
 
 	int err = -EIO;
-	uint16_t len = (uint16_t)read_buffer_len(m.spi);
+	uint16_t available;
 
-	if (len == 0) {
+	if (read_register(m.spi, QCA_REG_RDBUF_AVAILABLE, &available) != 0) {
+		goto out;
+	}
+
+	if (available == 0) {
 		err = 0;
 		goto out;
 	}
 
-	len = MIN(len, (uint16_t)(bufsize-2));
+	/* More than the device can hold. The line is likely to be floating. */
+	if (available > QCA_HW_BUFSIZE + QCA_HW_PKT_LEN) {
+		QCA_ERROR("invalid length %u", available);
+		goto out;
+	}
+
+	const uint16_t len = (uint16_t)MIN((size_t)available, bufsize);
 
 	if (fetch_buffer(m.spi, len) == 0) {
 		if (read_buffer(m.spi, buf, len) == 0) {
@@ -371,6 +380,9 @@ int qca_input(const void *instream, size_t instream_len)
 	if (p == NULL) {
 		return -EINVAL;
 	}
+	if (m.rxq == NULL) { /* not initialized, or failed to */
+		return -ENODEV;
+	}
 
 	uint8_t *buf = (uint8_t *)malloc(QCA_MAX_BUFSIZE);
 
@@ -404,6 +416,55 @@ int qca_reset(void)
 	return qca_write_reg(QCA_REG_SPI_CONFIG, 0x40);
 }
 
+/* Unit tests skip the device initialization unless they ask for it. */
+#if !defined(UNIT_TEST) || defined(QCA_TEST_DEVICE_INIT)
+static bool is_device_present(void)
+{
+	uint16_t signature = 0;
+
+	/* The first read after reset may fail. Try once more. */
+	for (int i = 0; i < 2; i++) {
+		if (qca_read_reg(QCA_REG_SIGNATURE, &signature) == 0 &&
+				signature == QCA_SIGNATURE) {
+			return true;
+		}
+	}
+
+	QCA_ERROR("QCA700x not found: %x", signature);
+
+	return false;
+}
+
+static int initialize_device(void)
+{
+	uint16_t intsrc;
+	int err;
+
+	if (!is_device_present()) {
+		return -ENODEV;
+	}
+
+	if ((err = qca_write_reg(QCA_REG_ACT_CTR, 2)) != 0 ||
+			(err = qca_write_reg(QCA_REG_INT_ENABLE,
+				0x41/*cpu_on and packet_available*/)) != 0) {
+		return err;
+	}
+
+	/* Clear any interrupts that occurred before system initialization to
+	 * avoid missing them. */
+	if ((err = qca_read_reg(QCA_REG_INT_SRC, &intsrc)) != 0) {
+		return err;
+	}
+
+	return qca_write_reg(QCA_REG_INT_SRC, intsrc);
+}
+#else
+static int initialize_device(void)
+{
+	return 0;
+}
+#endif
+
 int qca_init(struct lm_spi_device *spi_iface,
 		qca_handler_t handler, void *handler_ctx)
 {
@@ -418,34 +479,10 @@ int qca_init(struct lm_spi_device *spi_iface,
 
 	pthread_mutex_init(&m.transaction_lock, NULL);
 
-	int err = 0;
-#if !defined(UNIT_TEST)
-	uint16_t signature;
-	err |= qca_read_reg(QCA_REG_SIGNATURE, &signature);
+	const int err = initialize_device();
 
-	if (signature != QCA_SIGNATURE || err) {
-		err |= qca_read_reg(QCA_REG_SIGNATURE, &signature);
-		if (signature != QCA_SIGNATURE || err) {
-			QCA_ERROR("QCA700x not found(%d): %x", err, signature);
-			err = -ENODEV;
-			goto out;
-		}
-	}
-
-	err |= qca_write_reg(QCA_REG_ACT_CTR, 2);
-	err |= qca_write_reg(QCA_REG_INT_ENABLE,
-			0x41/*cpu_on and packet_available*/);
-
-        /* Clear any interrupts that occurred before system initialization to
-         * avoid missing them. */
-	uint16_t intsrc;
-	err |= qca_read_reg(QCA_REG_INT_SRC, &intsrc);
-	err |= qca_write_reg(QCA_REG_INT_SRC, intsrc);
-out:
-#endif
 	if (err) {
-		pthread_mutex_destroy(&m.transaction_lock);
-		ringbuf_destroy(m.rxq);
+		qca_deinit();
 		QCA_ERROR("QCA700x init failed(%d)", err);
 	}
 
@@ -454,6 +491,11 @@ out:
 
 void qca_deinit(void)
 {
+	if (!m.rxq) { /* not initialized, or failed to */
+		return;
+	}
+
 	pthread_mutex_destroy(&m.transaction_lock);
 	ringbuf_destroy(m.rxq);
+	m.rxq = NULL;
 }

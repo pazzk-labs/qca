@@ -134,8 +134,9 @@ int qca_clear_interrupt(void);
  * @param[out] buf Pointer to the buffer where the read data will be stored.
  * @param[in] bufsize Size of the buffer, in bytes.
  *
- * @return The number of bytes read on success, or a negative error code on
- *         failure.
+ * @return The number of bytes read on success, 0 if there is no data to read,
+ *         -EINVAL if the buffer is NULL or its size is 0, or -EIO if the SPI
+ *         transfer fails or the device reports more than it can hold.
  */
 int qca_read(void *buf, size_t bufsize);
 
