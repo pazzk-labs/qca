@@ -18,6 +18,14 @@
 #define QCA_SPI_WRAPPER_LEN	10
 #define QCA_ETH_MAXLEN		1500
 
+#define RX_PREFIX_LEN		12 /* hw-generated frame length + SOF + PL + Ver */
+#define RX_POSTFIX_LEN		2 /* 0x5555 */
+
+#if QCA_RX_MIN_PACKET_LEN < 14 || QCA_RX_MAX_PACKET_LEN > 1522 || \
+		QCA_RX_MIN_PACKET_LEN > QCA_RX_MAX_PACKET_LEN
+#error "QCA_RX_MIN_PACKET_LEN and QCA_RX_MAX_PACKET_LEN must be in 14 to 1522"
+#endif
+
 #if !defined(MIN)
 #define MIN(a, b)		(((a) > (b))? (b) : (a))
 #endif
@@ -32,6 +40,7 @@ static struct {
 	pthread_mutex_t transaction_lock;
 	qca_handler_t cb;
 	void *cb_ctx;
+	struct qca_rx_stats rx_stats;
 } m;
 
 static int writeread(struct lm_spi_device *iface, const void *tx, size_t txsize,
@@ -274,10 +283,95 @@ int qca_write_encoding(const void *data, size_t datasize)
 	return err;
 }
 
+static bool parse_rx_header(const uint8_t p[RX_PREFIX_LEN], size_t *packet_len)
+{
+	const uint32_t frame_len = ((uint32_t)p[0] << 24) |
+		((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+	const size_t len = ((size_t)p[9] << 8) | p[8];
+
+	if (p[10] != 0 || p[11] != 0) {
+		return false;
+	}
+	if (p[4] != 0xaa || p[5] != 0xaa || p[6] != 0xaa || p[7] != 0xaa) {
+		return false;
+	}
+	if (len < QCA_RX_MIN_PACKET_LEN) {
+		QCA_ERROR("too short frame: %u", (unsigned int)len);
+		m.rx_stats.too_short++;
+		return false;
+	}
+	if (len > QCA_RX_MAX_PACKET_LEN) {
+		QCA_ERROR("too long frame: %u", (unsigned int)len);
+		m.rx_stats.too_long++;
+		return false;
+	}
+	if (frame_len > QCA_MAX_BUFSIZE) {
+		return false;
+	}
+
+	*packet_len = len;
+
+	return true;
+}
+
+static void skip_byte(void)
+{
+	ringbuf_consume(m.rxq, 1);
+	m.rx_stats.skipped_bytes++;
+}
+
+/* Delivers every complete frame in the queue. Returns -EAGAIN if the rest of
+ * a frame is yet to come. Only one byte is dropped on a malformed frame, as a
+ * valid one may begin within it. */
+static int process_rxq(uint8_t *buf)
+{
+	while (ringbuf_length(m.rxq) > RX_PREFIX_LEN + RX_POSTFIX_LEN) {
+		uint8_t prefix[RX_PREFIX_LEN];
+		uint8_t postfix[RX_POSTFIX_LEN];
+		size_t packet_len;
+
+		ringbuf_peek(m.rxq, 0, prefix, sizeof(prefix));
+
+		if (!parse_rx_header(prefix, &packet_len)) {
+			skip_byte();
+			continue;
+		}
+
+		const size_t total = RX_PREFIX_LEN + packet_len + RX_POSTFIX_LEN;
+
+		if (ringbuf_length(m.rxq) < total) {
+			return -EAGAIN;
+		}
+
+		ringbuf_peek(m.rxq, RX_PREFIX_LEN + packet_len,
+				postfix, sizeof(postfix));
+
+		if (postfix[0] != 0x55 || postfix[1] != 0x55) {
+			m.rx_stats.bad_footer++;
+			skip_byte();
+			continue;
+		}
+
+		ringbuf_peek(m.rxq, RX_PREFIX_LEN, buf, packet_len);
+		ringbuf_consume(m.rxq, total);
+
+		if (m.cb) {
+			(*m.cb)(buf, packet_len, m.cb_ctx);
+		}
+	}
+
+	return 0;
+}
+
 int qca_input(const void *instream, size_t instream_len)
 {
-#define PREFIX_LEN	12 /* hw-generated frame length + SOF + PL + Ver */
-#define POSTFIX_LEN	2 /* 0x5555 */
+	const uint8_t *p = (const uint8_t *)instream;
+	int err;
+
+	if (p == NULL) {
+		return -EINVAL;
+	}
+
 	uint8_t *buf = (uint8_t *)malloc(QCA_MAX_BUFSIZE);
 
 	if (buf == NULL) {
@@ -285,40 +379,24 @@ int qca_input(const void *instream, size_t instream_len)
 		return -ENOMEM;
 	}
 
-	ringbuf_write(m.rxq, instream, instream_len);
-
-	while (ringbuf_length(m.rxq) > PREFIX_LEN + POSTFIX_LEN) {
-		uint8_t p[PREFIX_LEN];
-		ringbuf_peek(m.rxq, 0, p, sizeof(p));
-
-		const uint32_t frame_len = (uint32_t)
-			((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]);
-		const uint8_t magic = p[4] ^ p[5] ^ p[6] ^ p[7];
-		const uint16_t ver = (uint16_t)((p[10] << 8) | p[11]);
-		if (frame_len > QCA_MAX_BUFSIZE ||
-				p[4] != 0xaa || magic != 0 || ver != 0) {
-			ringbuf_consume(m.rxq, 1); /* drop one byte */
-			continue;
-		}
-
-		const size_t packet_len = ((size_t)p[9] << 8) | p[8];
-		const size_t received_len = ringbuf_length(m.rxq);
-		if (packet_len > received_len - PREFIX_LEN - POSTFIX_LEN) {
-			free(buf);
-			return -EAGAIN;
-		}
-
-		ringbuf_read(m.rxq, PREFIX_LEN, buf, packet_len);
-		ringbuf_consume(m.rxq, PREFIX_LEN + packet_len + POSTFIX_LEN);
-
-		if (m.cb) {
-			(*m.cb)(buf, packet_len, m.cb_ctx);
-		}
-	}
+	/* The input may be larger than the space left in the queue. It always
+	 * makes progress because what process_rxq() leaves behind is less than
+	 * a frame, which is smaller than the queue. */
+	do {
+		const size_t written = ringbuf_write(m.rxq, p, instream_len);
+		p += written;
+		instream_len -= written;
+		err = process_rxq(buf);
+	} while (instream_len > 0);
 
 	free(buf);
 
-	return 0;
+	return err;
+}
+
+void qca_get_rx_stats(struct qca_rx_stats *stats)
+{
+	*stats = m.rx_stats;
 }
 
 int qca_reset(void)

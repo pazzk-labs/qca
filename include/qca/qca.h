@@ -18,6 +18,17 @@ extern "C" {
 #define QCA_MIN_PACKET_LEN	60U /* ethernet frame minimum length */
 #define QCA_SIGNATURE		0xAA55
 
+/* Frames out of this range are dropped on reception. Override these at build
+ * time, within 14 to 1522, to receive others: a header-only frame at least and
+ * a double VLAN tagged one at most. Check the length in the handler before
+ * lowering the minimum. */
+#if !defined(QCA_RX_MIN_PACKET_LEN)
+#define QCA_RX_MIN_PACKET_LEN	60
+#endif
+#if !defined(QCA_RX_MAX_PACKET_LEN)
+#define QCA_RX_MAX_PACKET_LEN	1518 /* 1500 payload + 14 header + 4 VLAN tag */
+#endif
+
 enum {
 	QCA_REG_BUFFER		= 0x0000,
 	QCA_REG_BUFSIZE		= 0x0100,
@@ -37,6 +48,14 @@ typedef uint16_t qca_reg_t;
 typedef void (*qca_handler_t)(const void *frame, size_t frame_size, void *ctx);
 
 struct lm_spi_device;
+
+/** Counts since boot. They wrap around. */
+struct qca_rx_stats {
+	uint32_t too_short; /*< frames below QCA_RX_MIN_PACKET_LEN */
+	uint32_t too_long; /*< frames over QCA_RX_MAX_PACKET_LEN */
+	uint32_t bad_footer; /*< frames not ending with the footer */
+	uint32_t skipped_bytes; /*< bytes dropped to find the next frame */
+};
 
 /**
  * @brief Initializes the QCA device.
@@ -126,13 +145,29 @@ int qca_read(void *buf, size_t bufsize);
  *
  * This function takes the input stream from SPI, decapsulates it, and then
  * delivers the resulting Ethernet frame to the specified callback function.
+ * The input may hold a part of a frame, or several frames.
  *
  * @param[in] instream Pointer to the input stream data.
  * @param[in] instream_len Length of the input stream data.
  *
- * @return 0 on success, or a negative error code on failure.
+ * @return 0 on success, -EAGAIN if the input is accepted but the last frame is
+ *         incomplete, or another negative error code on failure. 0 is returned
+ *         as well if what remains is too short, up to 14 bytes, to tell.
+ *
+ * @note Do not pass the same input again on -EAGAIN. Pass what comes next.
+ * @note This function is not thread-safe, and must not be called from the
+ *       callback. The frame is valid only until the callback returns.
  */
 int qca_input(const void *instream, size_t instream_len);
+
+/**
+ * @brief Gets how much is dropped on reception.
+ *
+ * @param[out] stats Pointer to where the counts are stored.
+ *
+ * @note The bytes of a dropped frame are counted in skipped_bytes as well.
+ */
+void qca_get_rx_stats(struct qca_rx_stats *stats);
 
 /**
  * @brief Writes encoded data to the QCA device.
