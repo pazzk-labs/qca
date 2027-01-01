@@ -19,14 +19,53 @@ static size_t nr_received;
 static uint8_t stream[16384];
 static size_t stream_len;
 
+static struct {
+	int fail_at; /* n-th transfer to fail, 1 for the first. 0 for none */
+	int count;
+	uint16_t signature;
+	uint16_t available;
+	size_t requested; /* length written to BUFSIZE register */
+	size_t data_len; /* length read from the buffer */
+	uint16_t space; /* WRBUF_AVAILABLE */
+	uint8_t written[1600]; /* written to the buffer including command */
+	size_t written_len;
+} spi;
+
+static void reset_spi(void) {
+	memset(&spi, 0, sizeof(spi));
+	spi.signature = QCA_SIGNATURE;
+}
+
 int lm_spi_writeread(struct lm_spi_device *dev,
 		const void *txdata, size_t txdata_len,
 		void *rxbuf, size_t rx_len) {
 	(void)dev;
-	(void)txdata;
-	(void)txdata_len;
-	if (rxbuf) {
-		memset(rxbuf, 0, rx_len);
+	const uint8_t *tx = (const uint8_t *)txdata;
+	uint8_t *rx = (uint8_t *)rxbuf;
+	const bool is_register = tx[0] & 0x40;
+	const uint16_t reg = (uint16_t)(((tx[0] & 0x3f) << 8) | tx[1]);
+
+	if (++spi.count == spi.fail_at) {
+		return -EBUSY;
+	}
+
+	if (is_register && rx) {
+		const uint16_t value = reg == QCA_REG_SIGNATURE ? spi.signature :
+			reg == QCA_REG_RDBUF_AVAILABLE ? spi.available :
+			reg == QCA_REG_WRBUF_AVAILABLE ? spi.space : 0;
+		LONGS_EQUAL(2, rx_len);
+		rx[0] = (uint8_t)(value >> 8);
+		rx[1] = (uint8_t)value;
+	} else if (is_register && reg == QCA_REG_BUFSIZE) {
+		LONGS_EQUAL(4, txdata_len);
+		spi.requested = (size_t)((tx[2] << 8) | tx[3]);
+	} else if (rx) {
+		spi.data_len = rx_len;
+		memset(rx, 0x5a, rx_len);
+	} else if (!is_register) {
+		CHECK(txdata_len <= sizeof(spi.written));
+		memcpy(spi.written, tx, txdata_len);
+		spi.written_len = txdata_len;
 	}
 	return 0;
 }
@@ -69,6 +108,7 @@ static uint8_t *put_frame(size_t packet_len, uint8_t seed) {
 TEST_GROUP(QCA_INPUT) {
 	void setup(void) {
 		clear();
+		reset_spi();
 		LONGS_EQUAL(0, qca_init(NULL, on_frame, NULL));
 	}
 	void teardown(void) {
@@ -273,4 +313,206 @@ TEST(QCA_INPUT, ShouldDeliver_WhenPacketLengthIsOnConfiguredLimit) {
 	LONGS_EQUAL(2, nr_received);
 	check_received(0, QCA_RX_MIN_PACKET_LEN, 1);
 	check_received(1, QCA_RX_MAX_PACKET_LEN, 2);
+}
+
+TEST_GROUP(QCA_READ) {
+	uint8_t buf[2000];
+
+	void setup(void) {
+		reset_spi();
+		LONGS_EQUAL(0, qca_init(NULL, NULL, NULL));
+		reset_spi();
+	}
+	void teardown(void) {
+		qca_deinit();
+	}
+};
+
+TEST(QCA_READ, ShouldReturnInval_WhenNoBufferGiven) {
+	spi.available = 100;
+	LONGS_EQUAL(-EINVAL, qca_read(buf, 0));
+	LONGS_EQUAL(-EINVAL, qca_read(NULL, sizeof(buf)));
+	LONGS_EQUAL(0, spi.count);
+}
+
+TEST(QCA_READ, ShouldReturnZero_WhenNoDataAvailable) {
+	LONGS_EQUAL(0, qca_read(buf, sizeof(buf)));
+	LONGS_EQUAL(1, spi.count);
+}
+
+TEST(QCA_READ, ShouldReadAvailable_WhenBufferIsLargeEnough) {
+	spi.available = 100;
+	LONGS_EQUAL(100, qca_read(buf, sizeof(buf)));
+	LONGS_EQUAL(100, spi.requested);
+	LONGS_EQUAL(100, spi.data_len);
+}
+
+TEST(QCA_READ, ShouldReadAsMuchAsBufferHolds_WhenMoreAvailable) {
+	/* 1532 is what a frame of the maximum length takes */
+	const size_t size[] = { 1, 2, 3, 128, 1532 };
+	spi.available = 3000;
+	for (size_t i = 0; i < ARRAY_LEN(size); i++) {
+		memset(buf, 0, sizeof(buf));
+		LONGS_EQUAL(size[i], qca_read(buf, size[i]));
+		LONGS_EQUAL(size[i], spi.requested);
+		LONGS_EQUAL(size[i], spi.data_len);
+		BYTES_EQUAL(0, buf[size[i]]);
+	}
+}
+
+TEST(QCA_READ, ShouldNotTruncateSize_WhenBufferIsLargerThan16Bits) {
+	static uint8_t large[65536 + 2];
+	spi.available = 100;
+	for (size_t i = 65536; i <= sizeof(large); i++) {
+		LONGS_EQUAL(100, qca_read(large, i));
+	}
+}
+
+TEST(QCA_READ, ShouldReturnError_WhenAvailableIsMoreThanDeviceHolds) {
+	spi.available = 3167;
+	LONGS_EQUAL(1532, qca_read(buf, 1532));
+	spi.available = 3168;
+	LONGS_EQUAL(-EIO, qca_read(buf, 1532));
+	spi.available = 0xffff; /* MISO stuck high */
+	LONGS_EQUAL(-EIO, qca_read(buf, 1532));
+}
+
+TEST(QCA_READ, ShouldReturnError_WhenAnyTransferFails) {
+	for (int i = 1; i <= 3; i++) {
+		reset_spi();
+		spi.available = 100;
+		spi.fail_at = i;
+		LONGS_EQUAL(-EIO, qca_read(buf, sizeof(buf)));
+		LONGS_EQUAL(i, spi.count);
+	}
+	/* and the lock is released */
+	LONGS_EQUAL(100, qca_read(buf, sizeof(buf)));
+}
+
+TEST_GROUP(QCA_INIT) {
+	void setup(void) {
+		reset_spi();
+	}
+	void teardown(void) {
+		qca_deinit();
+	}
+};
+
+TEST(QCA_INIT, ShouldSucceed_WhenFirstSignatureReadFails) {
+	spi.fail_at = 1;
+	LONGS_EQUAL(0, qca_init(NULL, NULL, NULL));
+}
+
+TEST(QCA_INIT, ShouldReturnNodev_WhenSignatureMismatches) {
+	spi.signature = 0;
+	LONGS_EQUAL(-ENODEV, qca_init(NULL, NULL, NULL));
+	LONGS_EQUAL(2, spi.count);
+}
+
+TEST(QCA_INIT, ShouldReturnError_WhenAnyTransferFailsAfterDetection) {
+	for (int i = 2; i <= 5; i++) {
+		reset_spi();
+		spi.fail_at = i;
+		LONGS_EQUAL(-EBUSY, qca_init(NULL, NULL, NULL));
+		LONGS_EQUAL(i, spi.count);
+	}
+}
+
+TEST(QCA_INIT, ShouldBeSafeToDeinit_WhenInitFailedOrNeverCalled) {
+	qca_deinit();
+	spi.signature = 0;
+	LONGS_EQUAL(-ENODEV, qca_init(NULL, NULL, NULL));
+	qca_deinit();
+	qca_deinit();
+}
+
+TEST(QCA_INIT, ShouldRefuseInput_WhenNotInitialized) {
+	const uint8_t data[20] = { 0, };
+	LONGS_EQUAL(-ENODEV, qca_input(data, sizeof(data)));
+}
+
+TEST(QCA_INIT, ShouldSucceed_WhenCalledAgainAfterFailure) {
+	spi.signature = 0;
+	LONGS_EQUAL(-ENODEV, qca_init(NULL, NULL, NULL));
+	reset_spi();
+	LONGS_EQUAL(0, qca_init(NULL, NULL, NULL));
+}
+
+TEST_GROUP(QCA_WRITE) {
+	uint8_t data[1600];
+
+	void setup(void) {
+		reset_spi();
+		LONGS_EQUAL(0, qca_init(NULL, NULL, NULL));
+		reset_spi();
+		spi.space = 3000;
+		for (size_t i = 0; i < sizeof(data); i++) {
+			data[i] = pattern(i, 1);
+		}
+	}
+	void teardown(void) {
+		qca_deinit();
+	}
+};
+
+TEST(QCA_WRITE, ShouldWriteFrame_WhenLengthIsOnBoundary) {
+	const size_t len[] = { 60, 1500, 1501, 1514, 1518 };
+
+	for (size_t i = 0; i < ARRAY_LEN(len); i++) {
+		const uint8_t header[] = { 0, 0, 0xaa, 0xaa, 0xaa, 0xaa,
+			(uint8_t)len[i], (uint8_t)(len[i] >> 8), 0, 0 };
+		const uint8_t footer[] = { 0x55, 0x55 };
+
+		LONGS_EQUAL(0, qca_write_encoding(data, len[i]));
+		LONGS_EQUAL(len[i] + 10, spi.requested);
+		LONGS_EQUAL(len[i] + 12, spi.written_len);
+		MEMCMP_EQUAL(header, spi.written, sizeof(header));
+		MEMCMP_EQUAL(data, &spi.written[10], len[i]);
+		MEMCMP_EQUAL(footer, &spi.written[10 + len[i]], sizeof(footer));
+	}
+}
+
+TEST(QCA_WRITE, ShouldReturnInval_WhenFrameIsTooLongOrNull) {
+	LONGS_EQUAL(-EINVAL, qca_write_encoding(data, 1519));
+	LONGS_EQUAL(-EINVAL, qca_write_encoding(NULL, 60));
+	LONGS_EQUAL(0, spi.count);
+}
+
+TEST(QCA_WRITE, ShouldReturnError_WhenSpaceIsNotEnough) {
+	const size_t len[] = { 60, 1518 };
+
+	for (size_t i = 0; i < ARRAY_LEN(len); i++) {
+		/* 10 for the SPI frame and 4 for what hardware adds */
+		spi.written_len = 0;
+		spi.space = (uint16_t)(len[i] + 13);
+		LONGS_EQUAL(-EIO, qca_write_encoding(data, len[i]));
+		LONGS_EQUAL(0, spi.written_len);
+
+		spi.space = (uint16_t)(len[i] + 14);
+		LONGS_EQUAL(0, qca_write_encoding(data, len[i]));
+		LONGS_EQUAL(len[i] + 12, spi.written_len);
+	}
+}
+
+TEST(QCA_WRITE, ShouldPadWithZeros_WhenFrameIsShorterThanMinimum) {
+	const size_t len[] = { 14, 42, 54, 59 };
+	const uint8_t zeros[60] = { 0, };
+
+	for (size_t i = 0; i < ARRAY_LEN(len); i++) {
+		LONGS_EQUAL(0, qca_write_encoding(data, len[i]));
+		LONGS_EQUAL(70, spi.requested);
+		LONGS_EQUAL(72, spi.written_len);
+		BYTES_EQUAL(60, spi.written[6]);
+		BYTES_EQUAL(0, spi.written[7]);
+		MEMCMP_EQUAL(data, &spi.written[10], len[i]);
+		MEMCMP_EQUAL(zeros, &spi.written[10 + len[i]], 60 - len[i]);
+		BYTES_EQUAL(0x55, spi.written[70]);
+		BYTES_EQUAL(0x55, spi.written[71]);
+	}
+}
+
+TEST(QCA_WRITE, ShouldReturnInval_WhenShorterThanEthernetHeader) {
+	LONGS_EQUAL(-EINVAL, qca_write_encoding(data, 0));
+	LONGS_EQUAL(-EINVAL, qca_write_encoding(data, 13));
+	LONGS_EQUAL(0, spi.count);
 }

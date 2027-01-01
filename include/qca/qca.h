@@ -134,8 +134,9 @@ int qca_clear_interrupt(void);
  * @param[out] buf Pointer to the buffer where the read data will be stored.
  * @param[in] bufsize Size of the buffer, in bytes.
  *
- * @return The number of bytes read on success, or a negative error code on
- *         failure.
+ * @return The number of bytes read on success, 0 if there is no data to read,
+ *         -EINVAL if the buffer is NULL or its size is 0, or -EIO if the SPI
+ *         transfer fails or the device reports more than it can hold.
  */
 int qca_read(void *buf, size_t bufsize);
 
@@ -175,8 +176,9 @@ void qca_get_rx_stats(struct qca_rx_stats *stats);
  * This function encodes the given data and writes it to the QCA device over the
  * SPI interface.
  *
- * @param[in] data Pointer to the data to be encoded and written.
- * @param[in] datasize Size of the data to be encoded and written, in bytes.
+ * @param[in] data Pointer to the Ethernet frame to be encoded and written.
+ * @param[in] datasize Size of the frame in bytes including the Ethernet header,
+ *            from 14 to 1518. A frame shorter than 60 is padded with zeros.
  *
  * @return 0 on success, or a negative error code on failure.
  */

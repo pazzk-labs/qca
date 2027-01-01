@@ -15,6 +15,6 @@ INCLUDE_DIRS = \
 	../external/libmcu/interfaces/spi/include \
 
 MOCKS_SRC_DIRS =
-CPPUTEST_CPPFLAGS =
+CPPUTEST_CPPFLAGS = -DQCA_TEST_DEVICE_INIT
 
 include runners/MakefileRunner
